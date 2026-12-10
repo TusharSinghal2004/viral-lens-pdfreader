@@ -18,6 +18,8 @@ Run `npm run check` for TypeScript, `npm test` for the integration test, and `np
 
 The [demo video](demo.mp4) shows the reviewer workflow and explains the main design decision. Browser footage uses a fictional travel policy and local accounts.
 
+The submission was verified from a Git archive with no preinstalled dependencies or database. The production launcher and Edge walkthrough passed, including a visible page preview and rejection of cross-account and stale preview requests.
+
 ## How it works
 
 - Next.js and Tailwind provide the workspace. Express controls authentication, upload, retrieval, and PDF access.
