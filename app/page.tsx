@@ -20,6 +20,7 @@ const json = (body: unknown): RequestInit => ({
 const primary = 'rounded-lg bg-[#244737] px-4 py-2.5 text-sm font-semibold text-white hover:bg-[#365a48]';
 const input = 'w-full rounded-lg border border-[#c7d0c3] bg-white px-3 py-2.5 text-[#1c3028]';
 const sourceUrl = (citation: Citation) => `/api/documents/${citation.id}/file?version=${citation.version}#page=${citation.page}`;
+const previewUrl = (citation: Citation) => `/api/documents/${citation.id}/pages/${citation.page}?version=${citation.version}`;
 
 export default function Workspace() {
   const [documents, setDocuments] = useState<Document[] | null>(null);
@@ -31,6 +32,7 @@ export default function Workspace() {
   const [selection, setSelection] = useState('');
   const [answers, setAnswers] = useState<Answer[]>([]);
   const [citation, setCitation] = useState<Citation | null>(null);
+  const [previewFailed, setPreviewFailed] = useState(false);
   const [remove, setRemove] = useState<Document | null>(null);
   const picker = useRef<HTMLInputElement>(null);
   const replacing = useRef('');
@@ -137,7 +139,7 @@ export default function Workspace() {
             <h3 className="rounded-lg bg-[#edf3ea] p-3 text-sm font-semibold">{answer.question}</h3>
             {answer.passages.length ? <ul className="mt-2 space-y-3">{answer.passages.map((source, j) => <li key={j} className="border-l-2 border-[#88a393] pl-3">
               <blockquote className="whitespace-pre-line break-words text-sm leading-relaxed">{source.quote}</blockquote>
-              <button className="mt-1 max-w-full truncate text-left text-xs font-semibold underline" onClick={() => setCitation(source)}>{source.name} · Page {source.page}{source.ocr ? ' · OCR' : ''}</button>
+              <button className="mt-1 max-w-full truncate text-left text-xs font-semibold underline" onClick={() => { setPreviewFailed(false); setCitation(source); }}>{source.name} · Page {source.page}{source.ocr ? ' · OCR' : ''}</button>
             </li>)}</ul> : <p className="mt-3 text-sm">I couldn’t find a matching passage. Try the exact term used in your PDF or broaden the document selection.</p>}
           </article>)}
         </div>
@@ -153,7 +155,12 @@ export default function Workspace() {
         <div className="flex items-start justify-between gap-3"><div className="min-w-0"><h2 className="truncate font-semibold">{citation.name}</h2><p className="text-sm">Page {citation.page}</p></div><button className="text-sm underline" onClick={() => setCitation(null)}>Close</button></div>
         {citation.ocr && <p className="mt-2 text-sm">This excerpt was read from a scan. Check numbers and names on the original page.</p>}
         <a className="my-3 block text-sm underline" href={sourceUrl(citation)} target="_blank" rel="noreferrer">Open PDF page in a new tab</a>
-        <iframe title={`Source PDF, page ${citation.page}`} className="h-[55vh] w-full rounded border border-[#d6ded2]" src={sourceUrl(citation)} />
+        {previewFailed ? <p className="text-sm" role="status">Preview unavailable. Use the link above to open the original PDF.</p> :
+          <div className="max-h-[55vh] overflow-auto rounded border border-[#d6ded2]">
+            {/* This image comes from a private API that checks the session. */}
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img key={previewUrl(citation)} className="block w-full" alt={`Source PDF, page ${citation.page}`} src={previewUrl(citation)} onError={() => setPreviewFailed(true)} />
+          </div>}
       </aside>}
     </div>
     {remove && <div className="fixed inset-0 grid place-items-center bg-black/35 p-4"><section role="dialog" aria-modal="true" aria-labelledby="delete-title" className="w-full max-w-sm rounded-xl bg-white p-5">

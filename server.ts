@@ -7,7 +7,7 @@ import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
 import type { Request, Response, NextFunction } from 'express';
 import { fuseRanks, hasTableLookup, rankConcepts, searchQueries } from './retrieval.ts';
 import { pageBlocks, taggedBlocks } from './pdf-layout.ts';
-import { openOcr, readScannedPage } from './pdf-ocr.ts';
+import { openOcr, readScannedPage, renderPageImage } from './pdf-ocr.ts';
 
 const derive = promisify(scrypt);
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
@@ -191,12 +191,36 @@ export function createApp(path = process.env.DB_PATH || 'documents.sqlite') {
   }
   app.post('/api/documents', authenticate, upload.single('pdf'), save);
   app.put('/api/documents/:id', authenticate, upload.single('pdf'), save);
+  const findFile = db.prepare('SELECT file FROM documents WHERE id=? AND owner=? AND version=?');
   app.get('/api/documents/:id/file', authenticate, (req, res) => {
-    const row = db.prepare('SELECT file FROM documents WHERE id=? AND owner=? AND version=?')
+    const row = findFile
       .get(req.params.id, res.locals.owner, String(req.query.version ?? ''));
     if (!row) return missing(res);
     return res.type('application/pdf').set('Content-Disposition', 'inline; filename="source.pdf"')
       .set('Content-Security-Policy', "sandbox; default-src 'none'").send(Buffer.from(row.file as Uint8Array));
+  });
+  let rendering = 0;
+  app.get('/api/documents/:id/pages/:page', authenticate, async (req, res) => {
+    const number = Number(req.params.page);
+    const version = String(req.query.version ?? '');
+    const owner = res.locals.owner;
+    if (!Number.isInteger(number) || number < 1 || number > 300) return missing(res);
+    if (!find.get(req.params.id, owner) || !version) return missing(res);
+    if (rendering >= 2) return res.status(429).json({ error: 'Page preview is busy. Open the original PDF or retry shortly.' });
+    const row = findFile.get(req.params.id, owner, version);
+    if (!row) return missing(res);
+    rendering++;
+    const task = getDocument({ data: row.file as Uint8Array, useSystemFonts: true });
+    try {
+      const pdf = await task.promise;
+      if (number > pdf.numPages) return missing(res);
+      const { image } = await renderPageImage(await pdf.getPage(number), 1250);
+      if (find.get(req.params.id, owner)?.version !== version) return missing(res);
+      return res.type('png').send(image);
+    } finally {
+      try { await task.destroy(); }
+      finally { rendering--; }
+    }
   });
   app.delete('/api/documents/:id', authenticate, (req, res) => {
     if (!find.get(req.params.id, res.locals.owner)) return missing(res);
