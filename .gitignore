@@ -1,0 +1,9 @@
+node_modules/
+.next/
+next-env.d.ts
+*.tsbuildinfo
+*.sqlite*
+.env*
+!.env.example
+tmp/
+ViralLens_Take-Home__Chat_With_Your_Documents.pdf
