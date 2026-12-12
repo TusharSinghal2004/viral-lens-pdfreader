@@ -11,6 +11,18 @@ import { createApp } from '../server.ts';
 import { taggedBlocks } from '../pdf-layout.ts';
 import { openOcr, recognizePageImage } from '../pdf-ocr.ts';
 import { chunkPageLines } from '../retrieval.ts';
+import { validateAnswerSources } from '../rag.ts';
+
+test('renumbers inline citations to match the returned source list', () => {
+  const source = (page: number) => ({ id: 'doc', name: 'report.pdf', version: 'v1', ocr: false, page, quote: 'Award details' });
+  const passages = [source(1), source(2), source(3)];
+  assert.deepEqual(validateAnswerSources('The award is listed [2].', passages), {
+    answer: 'The award is listed [1].', passages: [passages[1]],
+  });
+  assert.deepEqual(validateAnswerSources('Details [3], [1], and [3].', passages), {
+    answer: 'Details [1], [2], and [1].', passages: [passages[2], passages[0]],
+  });
+});
 
 test('chunkPageLines preserves table rows and overlaps adjacent prose chunks', () => {
   const lines = [

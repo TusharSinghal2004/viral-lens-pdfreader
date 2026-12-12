@@ -285,7 +285,11 @@ export function validateAnswerSources(answer: string, passages: Evidence[]) {
   const numbers = (text: string) => (text.match(/\d+(?:[,.]\d+)*/g) ?? []).map(value => value.replace(/,/g, ''));
   const evidenceNumbers = new Set(sources.flatMap(source => numbers(source.quote)));
   if (numbers(answer.replace(/\[\d+\]/g, '')).some(value => !evidenceNumbers.has(value))) return null;
-  return sources;
+  const displayNumbers = new Map(indices.map((index, position) => [index, position + 1]));
+  return {
+    answer: answer.replace(/\[(\d+)\]/g, (_, index: string) => `[${displayNumbers.get(Number(index))}]`),
+    passages: sources,
+  };
 }
 
 function missingEvidence(model: string | null): RagReply {
@@ -383,9 +387,9 @@ export async function generateRagReply(
         if (!cited) return missingEvidence(usedModel);
         return {
           status: 'answer',
-          answer: parsed.answer.trim(),
+          answer: cited.answer.trim(),
           model: usedModel,
-          passages: cited,
+          passages: cited.passages,
         };
       }
     } catch {
@@ -614,7 +618,7 @@ export async function streamGroundedRagReply(
       }
       const cited = validateAnswerSources(cleanAnswer, passages);
       if (!cited) return missingEvidence(streamed.usedModel);
-      return { status: 'answer', answer: cleanAnswer, model: streamed.usedModel, passages: cited };
+      return { status: 'answer', answer: cited.answer, model: streamed.usedModel, passages: cited.passages };
     }
   } catch {
     // Fall back to non-streaming / extractive below.
