@@ -333,8 +333,7 @@ export class UserVectorStore {
         quote: row.quote,
       };
     }
-    const index = { vectors, chunks, terms: chunks.map(chunk =>
-      new Set(chunk.quote.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [])) };
+    const index = { vectors, chunks, terms: chunks.map(chunk => new Set(searchTerms(chunk.quote, Infinity))) };
     this.indexCache.set(owner, index);
     return index;
   }
@@ -342,17 +341,18 @@ export class UserVectorStore {
   searchVectors(
     owner: string,
     queryVec: Float32Array | null,
-    options: { documentId?: string; limit: number; minScore: number; query?: string },
+    options: { documentId?: string; limit: number; minScore: number; query?: string; originalQuery?: string },
   ): (Evidence & { score: number })[] {
     const { vectors, chunks, terms } = this.getUserIndex(owner);
-    const keywords = searchTerms(options.query ?? '');
-    const frequency = new Map(keywords.map(term => [term, 0]));
+    const queries = [options.originalQuery, options.query].filter((query): query is string => Boolean(query)).map(query => searchTerms(query));
+    const keywords = new Set(queries.flat());
+    const frequency = new Map([...keywords].map(term => [term, 0]));
     for (const [i, chunk] of chunks.entries()) {
       if (options.documentId && chunk.id !== options.documentId) continue;
       for (const term of keywords) if (terms[i].has(term)) frequency.set(term, frequency.get(term)! + 1);
     }
-    const weights = keywords.map(term => Math.log(1 + chunks.length / (1 + frequency.get(term)!)));
-    const totalWeight = weights.reduce((a, b) => a + b, 0);
+    const weights = new Map([...keywords].map(term => [term, Math.log(1 + chunks.length / (1 + frequency.get(term)!))]));
+    const weightedQueries = queries.map(terms => ({ terms, total: terms.reduce((sum, term) => sum + weights.get(term)!, 0) }));
     const matches: (Evidence & { score: number; rank: number })[] = [];
     for (let i = 0; i < chunks.length; i++) {
       const meta = chunks[i];
@@ -362,9 +362,8 @@ export class UserVectorStore {
       if (queryVec) for (let d = 0; d < EMBEDDING_DIMS; d++) {
         score += vectors[offset + d] * queryVec[d];
       }
-      const lexical = totalWeight
-        ? keywords.reduce((sum, term, j) => sum + (terms[i].has(term) ? weights[j] : 0), 0) / totalWeight
-        : 0;
+      const lexical = Math.max(0, ...weightedQueries.map(query => query.total
+        ? query.terms.reduce((sum, term) => sum + (terms[i].has(term) ? weights.get(term)! : 0), 0) / query.total : 0));
       if ((queryVec && score >= options.minScore) || lexical >= 0.72) {
         matches.push({ ...meta, score: Math.max(score, lexical), rank: 0.6 * Math.max(score, 0) + 0.4 * lexical });
       }

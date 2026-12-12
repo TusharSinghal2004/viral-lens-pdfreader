@@ -335,7 +335,8 @@ export function createApp(path = process.env.DB_PATH || 'documents.sqlite') {
     }) : null;
     const matches = scopeDocs.length
       ? userStore.searchVectors(owner, queryVector, {
-          query: [trimmedQuestion, searchQuery].join(' '),
+          query: searchQuery,
+          originalQuery: trimmedQuestion,
           documentId: documentId || undefined,
           limit: maxPassages,
           minScore,

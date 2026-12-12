@@ -101,9 +101,18 @@ export function pageBlocks(fragments: Fragment[]) {
     line.cells = cells;
   }
   const result: { text: string; table: boolean }[] = [];
+  const monthYear = /\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?\s+\d{4}\b/i;
   for (let i = 0; i < lines.length; i++) {
     const header = lines[i];
     const columns = header.cells;
+    const employer = lines[i + 1];
+    if (columns.length === 2 && /\b(?:intern|internship)\b/i.test(columns[0].text) && monthYear.test(columns[1].text) &&
+        employer?.cells.length === 1 && header.y - employer.y <= 24 &&
+        Math.abs(employer.cells[0].x - columns[0].x) <= 12 && !monthYear.test(employer.cells[0].text)) {
+      result.push({ table: false, text: columns[0].text + ' — ' + employer.cells[0].text + ' — ' + columns[1].text });
+      i++;
+      continue;
+    }
     const rows: string[][] = [];
     let consumedLines = 0;
     if (columns.length >= 2 && columns.length <= 12 && columns.every(cell => /[a-z]/i.test(cell.text) && cell.text.length <= 80)) {

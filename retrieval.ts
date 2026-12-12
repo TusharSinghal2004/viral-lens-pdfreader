@@ -39,9 +39,10 @@ export function chunkPageLines(
   flush();
   return chunks;
 }
-const stopWords = new Set('a an the is are was were what which who how much many does do did of for in on to at by from with can you me my it its this that and or given received please'.split(' '));
+const stopWords = new Set('a an the is are was were what which who when how much many does do did of for in on to at by from with can you me my it its this that and or given received please'.split(' '));
 
-export function searchTerms(text: string) {
+export function searchTerms(text: string, limit = 24) {
   return [...new Set((text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [])
-    .filter(word => word.length > 1 && !stopWords.has(word)))].slice(0, 24);
+    .filter(word => word.length > 1 && !stopWords.has(word))
+    .map(word => /^(?:interns|interned|interning|internship|internships)$/.test(word) ? 'intern' : word))].slice(0, limit);
 }

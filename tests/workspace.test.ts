@@ -476,6 +476,19 @@ test('stores documents and vector embeddings in separate per-user databases', as
   const query = { query: 'What is the travel allowance?', minScore: 0.6, limit: 1 };
   assert.match(userStore.searchVectors(aliceId, null, query)[0]?.quote ?? '', /155 per day/);
   assert.deepEqual(userStore.searchVectors(bobId, null, query), []);
+
+  const resume = makePdf([
+    'BT /F1 12 Tf 72 700 Td (Android Development Intern) Tj ET\n' +
+    'BT /F1 12 Tf 350 700 Td (Jun 2024 - Aug 2024) Tj ET\n' +
+    'BT /F1 12 Tf 72 680 Td (Netleon Technologies Pvt. Ltd.) Tj ET',
+  ], 'synthetic-resume.pdf');
+  const uploadedResume = await api('documents', alice, 'POST', resume);
+  assert.equal(uploadedResume.status, 201);
+  const hit = userStore.searchVectors(aliceId, null, {
+    ...query, originalQuery: 'when did I intern at netleon technologies', query: 'What was the academic award?',
+  })[0];
+  assert.equal(hit?.page, 1);
+  assert.match(hit?.quote ?? '', /Android Development Intern — Netleon Technologies Pvt\. Ltd\. — Jun 2024 - Aug 2024/);
 });
 
 test('persists user database across reopening and purges deleted PDF data from RAG', async t => {
