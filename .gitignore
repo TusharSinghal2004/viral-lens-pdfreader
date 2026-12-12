@@ -3,6 +3,7 @@ node_modules/
 next-env.d.ts
 *.tsbuildinfo
 *.sqlite*
+user_dbs/
 .env*
 !.env.example
 tmp/

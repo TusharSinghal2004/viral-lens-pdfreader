@@ -7,7 +7,7 @@ const screenshots = process.env.DEMO_FRAMES;
 if (screenshots) await mkdir(screenshots, { recursive: true });
 const browser = await chromium.launch({ channel: process.env.TEST_BROWSER_CHANNEL ?? 'msedge', headless: true });
 
-function policy(amount: number) {
+function policy(amount: number, padded = false) {
   const draw = (line: string, x: number, y: number) => `BT /F1 14 Tf ${x} ${y} Td (${line}) Tj ET`;
   const table = [
     draw('Program', 72, 675), draw('Fee USD', 280, 675),
@@ -15,7 +15,8 @@ function policy(amount: number) {
     draw('Kestrel', 72, 625), draw('195', 280, 625),
     draw('Osprey', 72, 600), draw('245', 280, 600),
   ].join('\n');
-  const streams = [draw('Travel policy handbook', 72, 700), draw('Program fee schedule', 72, 720) + '\n' + table];
+  const streams = [draw('Travel policy handbook', 72, 700) + (padded ? ' '.repeat(11 * 1024 * 1024) : ''),
+    draw('Program fee schedule', 72, 720) + '\n' + table];
   const objects = [
     '<< /Type /Catalog /Pages 2 0 R >>',
     '<< /Type /Pages /Kids [4 0 R 6 0 R] /Count 2 >>',
@@ -60,7 +61,7 @@ try {
     const completed = page.waitForResponse(response => response.url().startsWith(origin + '/api/documents') &&
       response.request().method() === (button === 'Replace' ? 'PUT' : 'POST'));
     await page.getByRole('button', { name: button, exact: true }).click();
-    await (await picker).setFiles({ name: 'travel-policy.pdf', mimeType: 'application/pdf', buffer: policy(amount) });
+    await (await picker).setFiles({ name: 'travel-policy.pdf', mimeType: 'application/pdf', buffer: policy(amount, button === 'Upload PDF') });
     const response = await completed;
     assert.equal(response.status(), button === 'Replace' ? 200 : 201, await response.text());
     await page.getByRole('status').waitFor({ state: 'hidden' });
@@ -96,7 +97,7 @@ try {
 
   await page.getByRole('button', { name: 'Close', exact: true }).click();
   await ask('What is the baggage refund?');
-  await page.getByText(/I couldn’t find a matching passage/).waitFor();
+  await page.getByText(/I couldn’t find a matching passage|do not (?:appear to )?contain|don't (?:appear to )?contain|no (?:matching|relevant|specific) (?:passage|details|information)|not mention|unable to find/i).waitFor();
   await capture('03-abstention');
 
   await upload('Replace', 180);
@@ -109,7 +110,7 @@ try {
 
   await page.getByRole('button', { name: 'Delete', exact: true }).click();
   await page.getByRole('button', { name: 'Delete PDF', exact: true }).click();
-  await page.getByText(/Upload a PDF up to 15 MB/).waitFor();
+  await page.getByText(/Upload a PDF up to 150 MB/).waitFor();
   assert.equal(await page.getByText(/Fee USD: 180/).count(), 0);
   await capture('05-deletion');
   const deleted = await owner.request.post(origin + '/api/chat', { data: { question: 'What is the Falcon price?' } });

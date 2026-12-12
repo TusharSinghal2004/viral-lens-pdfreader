@@ -1,9 +1,30 @@
 import { strict as assert } from 'node:assert';
 import { once } from 'node:events';
 import { test } from 'node:test';
-import { readFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { createCanvas } from '@napi-rs/canvas';
 import { createApp } from '../server.ts';
 import { taggedBlocks } from '../pdf-layout.ts';
+import { openOcr, recognizePageImage } from '../pdf-ocr.ts';
+import { chunkPageLines } from '../retrieval.ts';
+
+test('chunkPageLines preserves table rows and overlaps adjacent prose chunks', () => {
+  const lines = [
+    { text: 'Policy section one covers domestic travel approvals and manager sign-off requirements.', table: false },
+    { text: 'Receipts must be submitted within fourteen calendar days of returning from the trip.', table: false },
+    { text: 'Program: Falcon | Fee USD: 125 | Duration days: 30', table: true },
+  ];
+  const chunks = chunkPageLines(lines, 95, 30);
+  assert.equal(chunks.length, 3);
+  assert.match(chunks[0], /Policy section one/);
+  assert.match(chunks[1], /approvals|requirements/);
+  assert.match(chunks[1], /Receipts must be submitted/);
+  assert.equal(chunks[2], 'Program: Falcon | Fee USD: 125 | Duration days: 30');
+});
 
 test('tagged table merges headers and repeats the spanning row label', () => {
   const cell = (role: string, id: string, spans = {}) => ({ role, children: [{ id }], ...spans });
@@ -61,10 +82,17 @@ function makePdf(contents: string[], name: string) {
 }
 
 test('cited PDF evidence stays private and follows replacement and deletion', async t => {
+  const savedGeminiKey = process.env.GEMINI_API_KEY;
+  delete process.env.GEMINI_API_KEY;
   const { app, close } = createApp(':memory:');
   const server = app.listen(0, '127.0.0.1');
   await once(server, 'listening');
-  t.after(() => { server.close(); close(); });
+  t.after(() => {
+    server.close();
+    close();
+    if (savedGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = savedGeminiKey;
+  });
   const address = server.address();
   assert(address && typeof address === 'object');
   const api = (route: string, cookie = '', method = 'GET', body?: FormData | object) => fetch(
@@ -77,7 +105,17 @@ test('cited PDF evidence stays private and follows replacement and deletion', as
     assert.equal(response.status, 200);
     return response.headers.get('set-cookie')!.split(';')[0];
   }
+  const uppercaseSignup = await api('signup', '', 'POST', { email: 'Alice@example.org', password: 'test-password-123' });
+  assert.equal(uppercaseSignup.status, 400);
+  const uppercaseLogin = await api('login', '', 'POST', { email: 'Alice@example.org', password: 'test-password-123' });
+  assert.equal(uppercaseLogin.status, 400);
+  for (const invalid of ['a@.b', 'a@b..c', 'a@b.c.']) {
+    const res = await api('signup', '', 'POST', { email: invalid, password: 'test-password-123' });
+    assert.equal(res.status, 400, `Expected ${invalid} to be rejected`);
+  }
   const alice = await signup('alice');
+  const trimmedLogin = await api('login', '', 'POST', { email: ' alice@example.org ', password: 'test-password-123' });
+  assert.equal(trimmedLogin.status, 200);
   const bob = await signup('bob');
   assert.equal((await api('documents')).status, 401);
   const uploadStart = performance.now();
@@ -95,6 +133,9 @@ test('cited PDF evidence stays private and follows replacement and deletion', as
   assert.equal((await api('chat', bob, 'POST', { ...question, documentId: doc.id })).status, 404);
   assert.equal((await (await api('chat', bob, 'POST', question)).json()).status, 'insufficient');
   assert.equal((await (await api('chat', alice, 'POST', { question: 'What is the relocation budget?' })).json()).status, 'insufficient');
+  const semantic = await (await api('chat', alice, 'POST', { question: 'How much money do staff get daily on trips?' })).json();
+  assert.match(semantic.passages[0]?.quote ?? '', /125 per day/);
+  assert.equal(semantic.passages[0]?.page, 2);
   const times = [];
   for (let i = 0; i < 25; i++) {
     const start = performance.now();
@@ -142,6 +183,12 @@ test('cited PDF evidence stays private and follows replacement and deletion', as
   assert.equal((await api(`documents/${doc.id}`, alice, 'DELETE')).status, 204);
   assert.equal((await api(`documents/${doc.id}/file?version=${updated.version}`, alice)).status, 404);
   assert.equal((await (await api('chat', alice, 'POST', question)).json()).status, 'insufficient');
+
+  const largePdf = makePdf(['BT /F1 12 Tf 72 700 Td (Large archive policy verified.) Tj ET' + ' '.repeat(16 * 1024 * 1024)], 'large.pdf');
+  const largeUpload = await api('documents', alice, 'POST', largePdf);
+  assert.equal(largeUpload.status, 201, await largeUpload.clone().text());
+  const largeDoc = await largeUpload.json();
+  assert.equal((await api(`documents/${largeDoc.id}`, alice, 'DELETE')).status, 204);
 
   const cases: { question: string; page: number; expected: RegExp }[] = [];
   for (const [name, count, page, rows] of [
@@ -239,4 +286,237 @@ test('cited PDF evidence stays private and follows replacement and deletion', as
     const degraded = await api('chat', alice, 'POST', { question: 'Apollo accession number', documentId: document.id });
     assert.equal((await degraded.json()).status, 'insufficient', 'Abstain on the degraded accession stamp');
   }
+
+  // Verify capabilities, upload progress tracking, and mocked Gemini conversational RAG
+  const caps = await (await api('capabilities', alice)).json();
+  assert.equal(caps.embeddingModel, 'Xenova/all-MiniLM-L6-v2');
+  const progressUpload = await api('documents?progressId=test-progress-1234', alice, 'POST', pdf('210'));
+  assert.equal(progressUpload.status, 201);
+  const progressDoc = await progressUpload.json();
+  const aliceProgress = await api('uploads/test-progress-1234', alice);
+  assert.equal(aliceProgress.status, 200);
+  assert.equal((await aliceProgress.json()).phase, 'done');
+  assert.equal((await api('uploads/test-progress-1234', bob)).status, 404);
+
+  process.env.GEMINI_API_KEY = 'test-gemini-key';
+  const realFetchForGemini = globalThis.fetch;
+  let geminiPayload = { found: true, isGreeting: false, answer: 'The daily travel allowance is **$210 per day** [1].', citedIndices: [1] };
+  let routerCalls = 0;
+  const geminiMock = t.mock.method(globalThis, 'fetch', (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    if (url.startsWith('https://generativelanguage.googleapis.com/')) {
+      const bodyStr = typeof init?.body === 'string' ? init.body : '';
+      if (url.includes(':streamGenerateContent')) {
+        const chunkText = bodyStr.includes('Do not mention or search uploaded PDFs')
+          ? 'Hi there! How can I help?'
+          : 'The allowance is **$210 per day** [1].';
+        const sse = `data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: chunkText.slice(0, 12) }] } }] })}\n\n` +
+          `data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: chunkText.slice(12) }] } }] })}\n\n`;
+        return Promise.resolve(new Response(sse, { status: 200, headers: { 'Content-Type': 'text/event-stream' } }));
+      }
+      if (bodyStr.includes('needsDocumentSearch')) {
+        routerCalls++;
+        if (bodyStr.includes('Latest message: Tell me a joke')) {
+          return Promise.resolve(Response.json({
+            candidates: [{ content: { parts: [{ text: JSON.stringify({ needsDocumentSearch: false, standaloneQuery: '', conversationalReply: 'Why did the PDF cross the road? To get indexed!' }) }] } }],
+          }));
+        }
+        return Promise.resolve(Response.json({
+          candidates: [{ content: { parts: [{ text: JSON.stringify({ needsDocumentSearch: true, standaloneQuery: 'What is the travel allowance?' }) }] } }],
+        }));
+      }
+      if (bodyStr.includes('Do not mention or search uploaded PDFs')) {
+        return Promise.resolve(Response.json({
+          candidates: [{ content: { parts: [{ text: JSON.stringify({ answer: 'Hi! How can I help you today?' }) }] } }],
+        }));
+      }
+      return Promise.resolve(Response.json({
+        candidates: [{ content: { parts: [{ text: JSON.stringify(geminiPayload) }] } }],
+      }));
+    }
+    return realFetchForGemini(input, init);
+  });
+  try {
+    const greeting = await (await api('chat', alice, 'POST', { question: 'hi' })).json();
+    assert.equal(greeting.status, 'chat');
+    assert.equal(greeting.answer, 'Hi! How can I help you today?');
+    assert.deepEqual(greeting.passages, []);
+    assert.equal(routerCalls, 0);
+
+    const offTopic = await (await api('chat', alice, 'POST', { question: 'Tell me a joke' })).json();
+    assert.equal(offTopic.status, 'chat');
+    assert.match(offTopic.answer, /indexed/);
+    assert.deepEqual(offTopic.passages, []);
+    assert.equal(routerCalls, 1);
+
+    const ragAnswer = await (await api('chat', alice, 'POST', {
+      question: 'What is it for trips?',
+      documentId: progressDoc.id,
+      history: [{ role: 'user', content: 'Checking the new handbook' }],
+    })).json();
+    assert.equal(ragAnswer.status, 'answer');
+    assert.match(ragAnswer.answer, /\$210 per day/);
+    assert.equal(ragAnswer.passages.length, 1);
+    assert.equal(ragAnswer.passages[0].page, 2);
+
+    const streamRes = await api('chat?stream=1', alice, 'POST', { question: 'hi' });
+    assert.equal(streamRes.status, 200);
+    const streamText = await streamRes.text();
+    assert.match(streamText, /event: delta/);
+    assert.match(streamText, /Hi there! How can I help\?/);
+    assert.match(streamText, /event: done/);
+  } finally {
+    geminiMock.mock.restore();
+    delete process.env.GEMINI_API_KEY;
+  }
+});
+
+test('recognizePageImage extracts white text inside a colored card', async () => {
+  const width = 1200;
+  const height = 700;
+  const canvas = createCanvas(width, height);
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#fffef6';
+  ctx.fillRect(0, 0, width, height);
+  ctx.fillStyle = '#0a0a0a';
+  ctx.font = '24px sans-serif';
+  ctx.fillText('The following values make up our core palette.', 80, 90);
+  ctx.fillStyle = '#258926';
+  ctx.fillRect(100, 180, 560, 320);
+  ctx.fillStyle = '#ffffff';
+  ctx.font = '28px sans-serif';
+  ctx.fillText('Barique Green', 140, 240);
+  ctx.font = '22px sans-serif';
+  ctx.fillText('HEX: #258926', 140, 420);
+
+  const worker = await openOcr();
+  try {
+    const fragments = await recognizePageImage(
+      { image: canvas.toBuffer('image/png'), scale: 1, height },
+      worker,
+    );
+    const text = fragments.map(item => item.str).join(' ');
+    assert.match(text, /Barique/i);
+    assert.match(text, /#258926/);
+  } finally {
+    await worker.terminate();
+  }
+});
+
+test('stores documents and vector embeddings in separate per-user databases', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'virallens-per-user-'));
+  const authPath = join(dir, 'auth.sqlite');
+  const { app, close, userStore } = createApp(authPath);
+  const server = app.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(async () => {
+    server.close();
+    close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  const address = server.address();
+  assert(address && typeof address === 'object');
+  const api = (route: string, cookie = '', method = 'GET', body?: FormData | object) => fetch(
+    `http://127.0.0.1:${address.port}/api/${route}`,
+    {
+      method,
+      headers: { cookie, ...(body && !(body instanceof FormData) ? { 'content-type': 'application/json' } : {}) },
+      body: body instanceof FormData ? body : body ? JSON.stringify(body) : undefined,
+    },
+  );
+  const signup = async (email: string) => {
+    const res = await api('signup', '', 'POST', { email, password: 'test-password-123' });
+    assert.equal(res.status, 200);
+    return res.headers.get('set-cookie')!.split(';')[0];
+  };
+  const alice = await signup('alice@example.org');
+  const bob = await signup('bob@example.org');
+  const uploadRes = await api('documents', alice, 'POST', pdf('155'));
+  assert.equal(uploadRes.status, 201);
+
+  const authDb = new DatabaseSync(authPath);
+  const users = authDb.prepare('SELECT id, email FROM users').all() as { id: string; email: string }[];
+  const tables = authDb.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as { name: string }[];
+  authDb.close();
+  assert.deepEqual(tables.map(row => row.name).sort(), ['sessions', 'users']);
+
+  const aliceId = users.find(u => u.email === 'alice@example.org')!.id;
+  const bobId = users.find(u => u.email === 'bob@example.org')!.id;
+  const aliceDbPath = userStore.userDbFilePath(aliceId)!;
+  const bobDbPath = userStore.userDbFilePath(bobId)!;
+  assert.equal(existsSync(aliceDbPath), true);
+  assert.equal(existsSync(bobDbPath), false);
+
+  const aliceAnswer = await (await api('chat', alice, 'POST', { question: 'What is the travel allowance?' })).json();
+  assert.match(aliceAnswer.passages[0]?.quote ?? '', /155 per day/);
+  const bobAnswer = await (await api('chat', bob, 'POST', { question: 'What is the travel allowance?' })).json();
+  assert.equal(bobAnswer.status, 'insufficient');
+  assert.equal(existsSync(bobDbPath), false);
+});
+
+test('persists user database across re-login and purges deleted PDF data from RAG', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'virallens-persist-'));
+  const authPath = join(dir, 'auth.sqlite');
+  const { app, close, userStore } = createApp(authPath);
+  const server = app.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(async () => {
+    server.close();
+    close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  const address = server.address();
+  assert(address && typeof address === 'object');
+  const api = (route: string, cookie = '', method = 'GET', body?: FormData | object) => fetch(
+    `http://127.0.0.1:${address.port}/api/${route}`,
+    {
+      method,
+      headers: { cookie, ...(body && !(body instanceof FormData) ? { 'content-type': 'application/json' } : {}) },
+      body: body instanceof FormData ? body : body ? JSON.stringify(body) : undefined,
+    },
+  );
+  const creds = { email: 'persist@example.org', password: 'test-password-123' };
+  const signup = await api('signup', '', 'POST', creds);
+  assert.equal(signup.status, 200);
+  const cookie1 = signup.headers.get('set-cookie')!.split(';')[0];
+
+  const makeNote = (text: string, name: string) => makePdf([`BT /F1 12 Tf 72 700 Td (${text}) Tj ET`], name);
+  const upA = await api('documents', cookie1, 'POST', makeNote('Project Alpha launch code is 9911.', 'alpha.pdf'));
+  const upB = await api('documents', cookie1, 'POST', makeNote('Project Beta budget is 4422 USD.', 'beta.pdf'));
+  assert.equal(upA.status, 201);
+  assert.equal(upB.status, 201);
+  const docA = await upA.json();
+  const docB = await upB.json();
+
+  await api('logout', cookie1, 'POST');
+  assert.equal((await api('documents', cookie1)).status, 401);
+
+  const login = await api('login', '', 'POST', creds);
+  assert.equal(login.status, 200);
+  const cookie2 = login.headers.get('set-cookie')!.split(';')[0];
+  const list = await (await api('documents', cookie2)).json();
+  assert.equal(list.length, 2);
+
+  const alphaBefore = await (await api('chat', cookie2, 'POST', { question: 'What is the Project Alpha launch code?' })).json();
+  assert.match(alphaBefore.passages[0]?.quote ?? '', /9911/);
+
+  assert.equal((await api(`documents/${docA.id}`, cookie2, 'DELETE')).status, 204);
+  const listAfter = await (await api('documents', cookie2)).json();
+  assert.deepEqual(listAfter.map((d: { id: string }) => d.id), [docB.id]);
+
+  const alphaAfter = await (await api('chat', cookie2, 'POST', { question: 'What is the Project Alpha launch code?' })).json();
+  assert.equal(alphaAfter.status, 'insufficient');
+  assert.deepEqual(alphaAfter.passages, []);
+
+  const betaAfter = await (await api('chat', cookie2, 'POST', { question: 'What is the Project Beta budget?' })).json();
+  assert.match(betaAfter.passages[0]?.quote ?? '', /4422/);
+
+  const authDb = new DatabaseSync(authPath);
+  const userRow = authDb.prepare('SELECT id FROM users WHERE email=?').get(creds.email) as { id: string };
+  authDb.close();
+  const userDb = new DatabaseSync(userStore.userDbFilePath(userRow.id)!);
+  const remainingDocs = userDb.prepare('SELECT doc FROM vector_chunks').all() as { doc: string }[];
+  userDb.close();
+  assert(remainingDocs.length > 0);
+  assert(remainingDocs.every(row => row.doc === docB.id));
 });
