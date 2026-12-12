@@ -399,8 +399,9 @@ export async function extract(
   onProgress?: (update: Partial<UploadProgress>) => void,
 ): Promise<ExtractedChunk[]> {
   const task = getDocument({ data: new Uint8Array(bytes), useSystemFonts: true });
-  const workers: (Awaited<ReturnType<typeof openOcr>> | undefined)[] = [undefined, undefined];
-  const workerTasks: Promise<void>[] = [Promise.resolve(), Promise.resolve()];
+  // One OCR worker keeps simultaneous raster decoding bounded on small hosts.
+  const workers: (Awaited<ReturnType<typeof openOcr>> | undefined)[] = [undefined];
+  const workerTasks: Promise<void>[] = [Promise.resolve()];
   let ocrError: unknown;
   try {
     const pdf = await task.promise;
@@ -420,7 +421,7 @@ export async function extract(
       if (ocr) {
         if (++scanPages > MAX_SCAN_PAGES) throw new Error('OCR page limit');
         onProgress?.({ phase: 'ocr', processedPages: page, totalPages: pdf.numPages, scanPages });
-        const slot = (scanPages - 1) % 2;
+        const slot = 0;
         await workerTasks[slot];
         if (ocrError) throw ocrError;
         const rendered = await renderPageImage(source, 2350);
@@ -444,6 +445,9 @@ export async function extract(
     }
     await Promise.all(workerTasks);
     if (ocrError) throw ocrError;
+    // Release OCR memory before loading/running the embedding model.
+    await Promise.all(workers.map(worker => worker?.terminate()));
+    workers.fill(undefined);
 
     const rawChunks: { page: number; chunkIndex: number; body: string; ocr: boolean }[] = [];
     for (let i = 0; i < pageLines.length; i++) {
