@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { mkdir } from 'node:fs/promises';
 import { chromium } from 'playwright-core';
+import { MAX_UPLOAD_MB } from '../upload-limits.ts';
 
 const origin = process.env.TEST_APP_URL ?? 'http://localhost:3000';
 const screenshots = process.env.DEMO_FRAMES;
@@ -110,7 +111,7 @@ try {
 
   await page.getByRole('button', { name: 'Delete', exact: true }).click();
   await page.getByRole('button', { name: 'Delete PDF', exact: true }).click();
-  await page.getByText(/Upload a PDF up to 150 MB/).waitFor();
+  await page.getByText(new RegExp(`Upload a PDF up to ${MAX_UPLOAD_MB} MB`)).waitFor();
   assert.equal(await page.getByText(/Fee USD: 180/).count(), 0);
   await capture('05-deletion');
   const deleted = await owner.request.post(origin + '/api/chat', { data: { question: 'What is the Falcon price?' } });

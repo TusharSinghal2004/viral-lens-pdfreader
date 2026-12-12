@@ -2,6 +2,7 @@
 
 import { Fragment, useEffect, useRef, useState } from 'react';
 import type { DragEvent, FormEvent } from 'react';
+import { MAX_UPLOAD_MB } from '../upload-limits.ts';
 
 type Document = { id: string; name: string; version: string };
 type Citation = Document & { page: number; quote: string; ocr?: boolean; score?: number };
@@ -393,6 +394,10 @@ export default function Workspace() {
   }
 
   function upload(file: File) {
+    if (file.size > MAX_UPLOAD_MB * 1024 * 1024) {
+      setError(`Choose a PDF up to ${MAX_UPLOAD_MB} MB.`);
+      return;
+    }
     const id = replacing.current;
     const progressId = typeof crypto?.randomUUID === 'function' ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
     const body = new FormData();
@@ -876,7 +881,7 @@ export default function Workspace() {
             {!documents.length ? (
               <div className="mt-4 rounded-lg border border-dashed border-neutral-300 bg-neutral-50/70 p-4 text-center">
                 <p className="text-xs leading-relaxed text-neutral-600">
-                  Upload a PDF up to 150 MB. Scans take longer to process.
+                  Upload a PDF up to {MAX_UPLOAD_MB} MB. Scans take longer to process.
                 </p>
               </div>
             ) : (
@@ -935,7 +940,7 @@ export default function Workspace() {
             )}
 
             <p className="mt-4 border-t border-neutral-100 pt-3 text-[11px] text-neutral-500">
-              Max 150 MB · 2,000 pages · 500 scan pages
+              Max {MAX_UPLOAD_MB} MB · 2,000 pages · 500 scan pages
             </p>
           </aside>
 

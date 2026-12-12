@@ -278,6 +278,20 @@ async function selectEvidenceOpenAI(question: string, evidence: Evidence[]): Pro
   }
 }
 
+export function validateAnswerSources(answer: string, passages: Evidence[]) {
+  const indices = [...new Set([...answer.matchAll(/\[(\d+)\]/g)].map(match => Number(match[1])))];
+  if (!indices.length || indices.some(index => index < 1 || index > passages.length)) return null;
+  const sources = indices.map(index => passages[index - 1]);
+  const numbers = (text: string) => (text.match(/\d+(?:[,.]\d+)*/g) ?? []).map(value => value.replace(/,/g, ''));
+  const evidenceNumbers = new Set(sources.flatMap(source => numbers(source.quote)));
+  if (numbers(answer.replace(/\[\d+\]/g, '')).some(value => !evidenceNumbers.has(value))) return null;
+  return sources;
+}
+
+function missingEvidence(model: string | null): RagReply {
+  return { status: 'insufficient', answer: 'I couldn’t find enough evidence in the retrieved passages to answer that.', model, passages: [] };
+}
+
 function fallbackEvidence(passages: Evidence[]): RagReply {
   const strong = passages.filter(item => item.score === undefined || item.score >= 0.5);
   return {
@@ -298,6 +312,7 @@ export async function generateRagReply(
   loadLocalEnv();
   const geminiKey = process.env.GEMINI_API_KEY?.trim();
   if (geminiKey) {
+    if (!passages.length) return missingEvidence(null);
     const model = process.env.GEMINI_MODEL?.trim() || DEFAULT_GEMINI_MODEL;
     const numberedSources = passages.length
       ? passages
@@ -363,16 +378,9 @@ export async function generateRagReply(
       const parsed = response?.data;
       const usedModel = response?.usedModel ?? model;
       if (parsed && typeof parsed.answer === 'string' && parsed.answer.trim()) {
-        if (parsed.isGreeting) {
-          return { status: 'chat', answer: parsed.answer.trim(), model: usedModel, passages: [] };
-        }
-        if (!parsed.found) {
-          return { status: 'insufficient', answer: parsed.answer.trim(), model: usedModel, passages: [] };
-        }
-        const indices = Array.isArray(parsed.citedIndices)
-          ? [...new Set(parsed.citedIndices.filter(n => Number.isInteger(n) && n >= 1 && n <= passages.length))]
-          : [];
-        const cited = indices.length ? indices.map(n => passages[n - 1]) : passages.slice(0, 3);
+        if (parsed.isGreeting || !parsed.found) return missingEvidence(usedModel);
+        const cited = validateAnswerSources(parsed.answer, passages);
+        if (!cited) return missingEvidence(usedModel);
         return {
           status: 'answer',
           answer: parsed.answer.trim(),
@@ -520,6 +528,7 @@ export async function streamGroundedRagReply(
   if (!geminiKey) {
     return generateRagReply(question, passages, history, documentNames);
   }
+  if (!passages.length) return missingEvidence(null);
   const model = process.env.GEMINI_MODEL?.trim() || DEFAULT_GEMINI_MODEL;
   const numberedSources = passages.length
     ? passages
@@ -601,11 +610,10 @@ export async function streamGroundedRagReply(
         ? streamed.text.replace(/^NOT_FOUND:\s*/, '').trim()
         : streamed.text;
       if (notFound) {
-        return { status: 'insufficient', answer: cleanAnswer, model: streamed.usedModel, passages: [] };
+        return missingEvidence(streamed.usedModel);
       }
-      const matches = [...cleanAnswer.matchAll(/\[(\d+)\]/g)].map(m => Number(m[1]));
-      const indices = [...new Set(matches.filter(n => Number.isInteger(n) && n >= 1 && n <= passages.length))];
-      const cited = indices.length ? indices.map(n => passages[n - 1]) : passages.slice(0, 3);
+      const cited = validateAnswerSources(cleanAnswer, passages);
+      if (!cited) return missingEvidence(streamed.usedModel);
       return { status: 'answer', answer: cleanAnswer, model: streamed.usedModel, passages: cited };
     }
   } catch {

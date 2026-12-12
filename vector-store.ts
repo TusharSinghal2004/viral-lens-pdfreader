@@ -3,6 +3,7 @@ import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { EMBEDDING_DIMS, packEmbedding, unpackEmbedding } from './embeddings.ts';
 import type { Evidence } from './rag.ts';
+import { searchTerms } from './retrieval.ts';
 
 export type StoredVectorChunk = {
   page: number;
@@ -30,6 +31,7 @@ type ChunkMeta = {
 type UserVectorIndex = {
   vectors: Float32Array;
   chunks: ChunkMeta[];
+  terms: Set<string>[];
 };
 
 /**
@@ -302,7 +304,7 @@ export class UserVectorStore {
     const cached = this.indexCache.get(owner);
     if (cached) return cached;
     const db = this.getExistingUserDb(owner);
-    if (!db) return { vectors: new Float32Array(0), chunks: [] };
+    if (!db) return { vectors: new Float32Array(0), chunks: [], terms: [] };
     const rows = db
       .prepare(
         `SELECT c.doc AS id, c.page, c.ocr, c.body AS quote, c.embedding, d.name, d.version
@@ -331,31 +333,43 @@ export class UserVectorStore {
         quote: row.quote,
       };
     }
-    const index = { vectors, chunks };
+    const index = { vectors, chunks, terms: chunks.map(chunk =>
+      new Set(chunk.quote.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [])) };
     this.indexCache.set(owner, index);
     return index;
   }
 
   searchVectors(
     owner: string,
-    queryVec: Float32Array,
-    options: { documentId?: string; limit: number; minScore: number },
+    queryVec: Float32Array | null,
+    options: { documentId?: string; limit: number; minScore: number; query?: string },
   ): (Evidence & { score: number })[] {
-    const { vectors, chunks } = this.getUserIndex(owner);
-    const matches: (Evidence & { score: number })[] = [];
+    const { vectors, chunks, terms } = this.getUserIndex(owner);
+    const keywords = searchTerms(options.query ?? '');
+    const frequency = new Map(keywords.map(term => [term, 0]));
+    for (const [i, chunk] of chunks.entries()) {
+      if (options.documentId && chunk.id !== options.documentId) continue;
+      for (const term of keywords) if (terms[i].has(term)) frequency.set(term, frequency.get(term)! + 1);
+    }
+    const weights = keywords.map(term => Math.log(1 + chunks.length / (1 + frequency.get(term)!)));
+    const totalWeight = weights.reduce((a, b) => a + b, 0);
+    const matches: (Evidence & { score: number; rank: number })[] = [];
     for (let i = 0; i < chunks.length; i++) {
       const meta = chunks[i];
       if (options.documentId && meta.id !== options.documentId) continue;
       const offset = i * EMBEDDING_DIMS;
       let score = 0;
-      for (let d = 0; d < EMBEDDING_DIMS; d++) {
+      if (queryVec) for (let d = 0; d < EMBEDDING_DIMS; d++) {
         score += vectors[offset + d] * queryVec[d];
       }
-      if (score >= options.minScore) {
-        matches.push({ ...meta, score });
+      const lexical = totalWeight
+        ? keywords.reduce((sum, term, j) => sum + (terms[i].has(term) ? weights[j] : 0), 0) / totalWeight
+        : 0;
+      if ((queryVec && score >= options.minScore) || lexical >= 0.72) {
+        matches.push({ ...meta, score: Math.max(score, lexical), rank: 0.6 * Math.max(score, 0) + 0.4 * lexical });
       }
     }
-    return matches.sort((a, b) => b.score - a.score).slice(0, options.limit);
+    return matches.sort((a, b) => b.rank - a.rank).slice(0, options.limit).map(({ rank: _rank, ...source }) => source);
   }
 
   userDbFilePath(owner: string): string | null {

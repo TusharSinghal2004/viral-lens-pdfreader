@@ -39,3 +39,9 @@ export function chunkPageLines(
   flush();
   return chunks;
 }
+const stopWords = new Set('a an the is are was were what which who how much many does do did of for in on to at by from with can you me my it its this that and or given received please'.split(' '));
+
+export function searchTerms(text: string) {
+  return [...new Set((text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [])
+    .filter(word => word.length > 1 && !stopWords.has(word)))].slice(0, 24);
+}

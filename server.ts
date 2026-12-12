@@ -10,6 +10,7 @@ import { pageBlocks, taggedBlocks } from './pdf-layout.ts';
 import { ocrPageLines, openOcr, renderPageImage } from './pdf-ocr.ts';
 import { embedQuery, embedTexts, warmEmbeddings } from './embeddings.ts';
 import { UserVectorStore } from './vector-store.ts';
+import { MAX_UPLOAD_MB } from './upload-limits.ts';
 import {
   generateRagReply,
   getRagCapabilities,
@@ -23,13 +24,15 @@ import type { ChatTurn, Evidence } from './rag.ts';
 
 loadLocalEnv();
 
-const MAX_UPLOAD_MB = 150;
 const MAX_PAGES = 2000;
 const MAX_SCAN_PAGES = 500;
 const MAX_CHARACTERS = 20_000_000;
 
 const derive = promisify(scrypt);
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
+const log = (event: string, fields: Record<string, string | number | boolean>) => {
+  if (import.meta.main) console.info(JSON.stringify({ event, ...fields }));
+};
 
 type UploadProgress = {
   owner: string;
@@ -139,12 +142,25 @@ export function createApp(path = process.env.DB_PATH || 'documents.sqlite') {
   app.get('/api/uploads/:progressId', authenticate, (req, res) => {
     const now = Date.now();
     for (const [id, item] of uploads) if (item.expires <= now) uploads.delete(id);
-    const entry = uploads.get(String(req.params.progressId));
+    const entry = uploads.get(res.locals.owner + ':' + String(req.params.progressId));
     if (!entry || entry.owner !== res.locals.owner) return res.status(404).json({ error: 'Upload progress not found.' });
     const { owner: _owner, expires: _expires, ...status } = entry;
     return res.json(status);
   });
   let indexing = 0;
+  const parseUpload = upload.single('pdf');
+  function admitUpload(req: Request, res: Response, next: NextFunction) {
+    if (indexing >= 1) return res.status(429).json({ error: 'Indexing is busy. Try again shortly.' });
+    indexing++;
+    parseUpload(req, res, error => {
+      if (error) {
+        indexing--;
+        next(error);
+        return;
+      }
+      void save(req, res).catch(next).finally(() => { indexing--; });
+    });
+  }
 
   async function save(req: Request, res: Response) {
     const owner = res.locals.owner;
@@ -154,9 +170,9 @@ export function createApp(path = process.env.DB_PATH || 'documents.sqlite') {
     if (!file || file.buffer.subarray(0, 1024).indexOf('%PDF-') === -1) {
       return res.status(400).json({ error: 'Choose a PDF file.' });
     }
-    if (indexing >= 2) return res.status(429).json({ error: 'Indexing is busy. Try again shortly.' });
+    const started = Date.now();
     const rawProgressId = typeof req.query.progressId === 'string' ? req.query.progressId : '';
-    const progressId = /^[a-zA-Z0-9-]{8,64}$/.test(rawProgressId) ? rawProgressId : '';
+    const progressId = /^[a-zA-Z0-9-]{8,64}$/.test(rawProgressId) ? owner + ':' + rawProgressId : '';
     const setProgress = (update: Partial<UploadProgress>) => {
       if (!progressId) return;
       const current = uploads.get(progressId) ?? {
@@ -172,15 +188,13 @@ export function createApp(path = process.env.DB_PATH || 'documents.sqlite') {
       uploads.set(progressId, { ...current, ...update, expires: Date.now() + 60_000 });
     };
     setProgress({ phase: 'parsing' });
-    indexing++;
     let chunks: ExtractedChunk[];
     try {
       chunks = await extract(file.buffer, setProgress);
-    } catch {
+    } catch (error) {
       setProgress({ phase: 'error' });
-      return res.status(422).json({ error: `This PDF could not be indexed. Use an unlocked PDF with at most ${MAX_PAGES} total pages and ${MAX_SCAN_PAGES} scan-only pages.` });
-    } finally {
-      indexing--;
+      log('pdf_index_failed', { kind: error instanceof Error ? error.name : 'Unknown', bytes: file.size, ms: Date.now() - started });
+      return res.status(422).json({ error: 'The PDF could not be indexed. Try an unlocked PDF, or retry if indexing is temporarily unavailable.' });
     }
     if (!chunks.length) {
       setProgress({ phase: 'error' });
@@ -200,6 +214,7 @@ export function createApp(path = process.env.DB_PATH || 'documents.sqlite') {
         chunks,
       });
       if (saved.conflict) {
+        setProgress({ phase: 'error' });
         return res.status(409).json({ error: 'The document changed while this upload was processing. Refresh and try again.' });
       }
     } catch (error) {
@@ -207,10 +222,11 @@ export function createApp(path = process.env.DB_PATH || 'documents.sqlite') {
       throw error;
     }
     setProgress({ phase: 'done' });
+    log('pdf_indexed', { chunks: chunks.length, bytes: file.size, ms: Date.now() - started });
     return res.status(previous ? 200 : 201).json({ id, name, version });
   }
-  app.post('/api/documents', authenticate, upload.single('pdf'), save);
-  app.put('/api/documents/:id', authenticate, upload.single('pdf'), save);
+  app.post('/api/documents', authenticate, admitUpload);
+  app.put('/api/documents/:id', authenticate, admitUpload);
   app.get('/api/documents/:id/file', authenticate, (req, res) => {
     const file = userStore.getDocumentFile(res.locals.owner, String(req.params.id), String(req.query.version ?? ''));
     if (!file) return missing(res);
@@ -289,7 +305,7 @@ export function createApp(path = process.env.DB_PATH || 'documents.sqlite') {
     }
 
     const routed = await routeChatIntent(trimmedQuestion, validHistory, docNames);
-    if (!routed.needsDocumentSearch && routed.reply) {
+    if (!documentId && !routed.needsDocumentSearch && routed.reply) {
       if (streamMode) {
         if (routed.reply.answer) sendEvent('delta', { text: routed.reply.answer });
         sendEvent('done', routed.reply);
@@ -298,7 +314,7 @@ export function createApp(path = process.env.DB_PATH || 'documents.sqlite') {
       return res.json(routed.reply);
     }
 
-    const searchQuery = routed.standaloneQuery;
+    const searchQuery = routed.standaloneQuery || trimmedQuestion;
     const empty = { status: 'insufficient' as const, answer: null, model: null, passages: [] as Evidence[] };
     if (!scopeDocs.length && !capabilities.llmConfigured) {
       if (streamMode) {
@@ -312,13 +328,20 @@ export function createApp(path = process.env.DB_PATH || 'documents.sqlite') {
 
     const maxPassages = capabilities.provider === 'gemini' ? 6 : 5;
     const minScore = capabilities.provider === 'gemini' ? 0.22 : 0.6;
+    const searchStarted = Date.now();
+    const queryVector = scopeDocs.length ? await embedQuery(searchQuery).catch(() => {
+      log('query_embedding_unavailable', {});
+      return null;
+    }) : null;
     const matches = scopeDocs.length
-      ? userStore.searchVectors(owner, await embedQuery(searchQuery), {
+      ? userStore.searchVectors(owner, queryVector, {
+          query: [trimmedQuestion, searchQuery].join(' '),
           documentId: documentId || undefined,
           limit: maxPassages,
           minScore,
         })
       : [];
+    log('document_retrieval', { matches: matches.length, vector: queryVector !== null, ms: Date.now() - searchStarted });
 
     if (!matches.length && capabilities.provider !== 'gemini') {
       if (streamMode) {
@@ -329,7 +352,7 @@ export function createApp(path = process.env.DB_PATH || 'documents.sqlite') {
     }
 
     const reply = streamMode
-      ? await streamGroundedRagReply(searchQuery, matches, validHistory, docNames, text => sendEvent('delta', { text }))
+      ? await streamGroundedRagReply(searchQuery, matches, validHistory, docNames, () => {})
       : await generateRagReply(searchQuery, matches, validHistory, docNames);
     const sourcesToVerify = reply.passages.length ? reply.passages : matches;
     const stillCurrent = sourcesToVerify.every(source => userStore.findDocument(owner, source.id)?.version === source.version);
@@ -342,6 +365,7 @@ export function createApp(path = process.env.DB_PATH || 'documents.sqlite') {
       return res.status(409).json({ error: message });
     }
     if (streamMode) {
+      if (reply.answer) sendEvent('delta', { text: reply.answer });
       sendEvent('done', reply);
       return res.end();
     }
@@ -350,6 +374,13 @@ export function createApp(path = process.env.DB_PATH || 'documents.sqlite') {
   app.use((error: Error, _req: Request, res: Response, _next: NextFunction) => {
     const uploadError = error instanceof multer.MulterError;
     const status = uploadError ? 400 : error instanceof SyntaxError ? 400 : 500;
+    if (status === 500) log('request_failed', { kind: error.name });
+    if (res.headersSent) {
+      if (res.get('Content-Type')?.includes('text/event-stream')) {
+        res.end('event: error\ndata: {"error":"The request could not be completed."}\n\n');
+      } else if (!res.writableEnded) res.destroy();
+      return;
+    }
     res.status(status).json({ error: uploadError ? `Upload one PDF, up to ${MAX_UPLOAD_MB} MB.` : status === 400 ? 'Invalid request.' : 'The request could not be completed.' });
   });
   return {

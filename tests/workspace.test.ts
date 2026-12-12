@@ -359,6 +359,15 @@ test('cited PDF evidence stays private and follows replacement and deletion', as
     assert.equal(ragAnswer.passages.length, 1);
     assert.equal(ragAnswer.passages[0].page, 2);
 
+    for (const answer of ['The amount is $210 per day.', 'The amount is $210 [99].', 'The amount is $999 [1].']) {
+      geminiPayload = { ...geminiPayload, answer };
+      const rejected = await (await api('chat', alice, 'POST', {
+        question: 'What is the travel allowance?', documentId: progressDoc.id,
+      })).json();
+      assert.equal(rejected.status, 'insufficient');
+      assert.deepEqual(rejected.passages, []);
+    }
+
     const streamRes = await api('chat?stream=1', alice, 'POST', { question: 'hi' });
     assert.equal(streamRes.status, 200);
     const streamText = await streamRes.text();
@@ -452,17 +461,21 @@ test('stores documents and vector embeddings in separate per-user databases', as
   const bobAnswer = await (await api('chat', bob, 'POST', { question: 'What is the travel allowance?' })).json();
   assert.equal(bobAnswer.status, 'insufficient');
   assert.equal(existsSync(bobDbPath), false);
+  const query = { query: 'What is the travel allowance?', minScore: 0.6, limit: 1 };
+  assert.match(userStore.searchVectors(aliceId, null, query)[0]?.quote ?? '', /155 per day/);
+  assert.deepEqual(userStore.searchVectors(bobId, null, query), []);
 });
 
-test('persists user database across re-login and purges deleted PDF data from RAG', async t => {
+test('persists user database across reopening and purges deleted PDF data from RAG', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'virallens-persist-'));
   const authPath = join(dir, 'auth.sqlite');
   const { app, close, userStore } = createApp(authPath);
+  let closed = false;
   const server = app.listen(0, '127.0.0.1');
   await once(server, 'listening');
   t.after(async () => {
     server.close();
-    close();
+    if (!closed) close();
     await rm(dir, { recursive: true, force: true });
   });
   const address = server.address();
@@ -519,4 +532,17 @@ test('persists user database across re-login and purges deleted PDF data from RA
   userDb.close();
   assert(remainingDocs.length > 0);
   assert(remainingDocs.every(row => row.doc === docB.id));
+
+  await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+  close();
+  closed = true;
+  const reopened = createApp(authPath);
+  try {
+    assert.deepEqual(reopened.userStore.listDocuments(userRow.id).map(d => d.id), [docB.id]);
+    assert.match(reopened.userStore.searchVectors(userRow.id, null, {
+      query: 'Project Beta budget', documentId: docB.id, limit: 1, minScore: 0.6,
+    })[0]?.quote ?? '', /4422/);
+  } finally {
+    reopened.close();
+  }
 });
